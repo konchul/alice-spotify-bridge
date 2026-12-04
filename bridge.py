@@ -11,6 +11,7 @@ import os
 import re
 import ssl
 import struct
+import subprocess
 import sys
 import time
 import websockets
@@ -139,9 +140,22 @@ def get_pulse_server_env():
     env = dict(os.environ)
     if "HOME" not in env:
         env["HOME"] = "/root"
+    # Ignore a stale socket path inherited from systemd/SSH environment.
+    pulse_server = env.get("PULSE_SERVER", "")
+    if pulse_server.startswith("unix:"):
+        path = pulse_server[5:]
+        if path.startswith("path="):
+            path = path[5:]
+        if path and not os.path.exists(path):
+            log.warning(f"Ignoring stale PULSE_SERVER={pulse_server}")
+            env.pop("PULSE_SERVER", None)
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if "XDG_RUNTIME_DIR" not in env and uid is not None:
+        runtime_dir = f"/run/user/{uid}"
+        if os.path.isdir(runtime_dir):
+            env["XDG_RUNTIME_DIR"] = runtime_dir
     if "PULSE_SERVER" not in env:
-        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-        uid = os.getuid() if hasattr(os, "getuid") else None
+        xdg_runtime = env.get("XDG_RUNTIME_DIR", "")
         candidates = []
         if xdg_runtime:
             candidates.append(os.path.join(xdg_runtime, "pulse", "native"))
@@ -153,6 +167,107 @@ def get_pulse_server_env():
                 env["PULSE_SERVER"] = f"unix:{sock}"
                 break
     return env
+
+def _run_pactl(args, env, timeout=5):
+    try:
+        return subprocess.run(
+            ["pactl", *args], env=env, capture_output=True, text=True,
+            timeout=timeout
+        )
+    except Exception as e:
+        log.warning(f"pactl {' '.join(args)} failed: {e}")
+        return None
+
+def ensure_pulse_audio():
+    """Returns (env, ok). Tries to start headless PulseAudio if it is not running."""
+    env = get_pulse_server_env()
+    info = _run_pactl(["info"], env)
+    if info is not None and info.returncode == 0:
+        return env, True
+
+    reason = ""
+    if info is not None:
+        reason = (info.stderr or info.stdout or "").strip()
+    log.warning(f"PulseAudio is not available{': ' + reason if reason else ''}")
+
+    pulse_bin = shutil.which("pulseaudio")
+    if not pulse_bin:
+        log.error("pulseaudio binary not found. Install: apt-get install pulseaudio pulseaudio-utils")
+        return env, False
+
+    log.info("Trying to start headless PulseAudio...")
+    try:
+        subprocess.run(
+            [pulse_bin, "--start", "--exit-idle-time=-1", "--disallow-exit=1"],
+            env=env, capture_output=True, text=True, timeout=15
+        )
+    except Exception as e:
+        log.warning(f"Failed to start PulseAudio: {e}")
+    time.sleep(0.5)
+
+    env = get_pulse_server_env()
+    info = _run_pactl(["info"], env)
+    if info is not None and info.returncode == 0:
+        log.info("PulseAudio started.")
+        return env, True
+
+    log.error(
+        "PulseAudio is still unavailable. Start it manually: "
+        "pulseaudio --start --exit-idle-time=-1 --disallow-exit=1"
+    )
+    return env, False
+
+def ensure_auto_null(env):
+    """Ensures the auto_null sink/monitor exists and is the default output."""
+    sinks = _run_pactl(["list", "short", "sinks"], env)
+    if sinks is None or sinks.returncode != 0:
+        log.error("Cannot query PulseAudio sinks; audio capture will not work.")
+        return False
+
+    if "auto_null" not in (sinks.stdout or ""):
+        log.warning("PulseAudio sink auto_null not found; loading module-null-sink...")
+        load = _run_pactl(
+            [
+                "load-module", "module-null-sink",
+                "sink_name=auto_null", "rate=44100", "channels=2",
+                "format=s16le",
+                "sink_properties=device.description=Spotify+AirPlay",
+            ],
+            env,
+        )
+        if load is not None and load.returncode != 0:
+            log.warning(f"module-null-sink load failed: {(load.stderr or '').strip()}")
+        sinks = _run_pactl(["list", "short", "sinks"], env)
+        if sinks is None or "auto_null" not in (sinks.stdout or ""):
+            log.error("Failed to create PulseAudio sink auto_null.")
+            return False
+
+    default = _run_pactl(["set-default-sink", "auto_null"], env)
+    if default is not None and default.returncode == 0:
+        log.info("PulseAudio default sink set to auto_null")
+    else:
+        log.warning("Could not set auto_null as the default PulseAudio sink")
+
+    vol = _run_pactl(["set-sink-volume", "auto_null", "85%"], env)
+    if vol is not None and vol.returncode == 0:
+        log.info("PulseAudio auto_null sink calibrated with -2.5 dB headroom (85%)")
+    else:
+        log.warning("Could not calibrate auto_null volume")
+
+    sources = _run_pactl(["list", "short", "sources"], env)
+    if sources is None or "auto_null.monitor" not in (sources.stdout or ""):
+        log.error("PulseAudio source auto_null.monitor not found; check PulseAudio config.")
+        return False
+
+    # Move already-playing streams (e.g. Soloist started before us) to auto_null.
+    inputs = _run_pactl(["list", "short", "sink-inputs"], env)
+    if inputs is not None and inputs.returncode == 0:
+        for line in (inputs.stdout or "").splitlines():
+            parts = line.split()
+            if parts:
+                _run_pactl(["move-sink-input", parts[0], "auto_null"], env)
+
+    return True
 
 def make_wav_header():
     """Generates standard 44-byte WAV header with 0x7FFFFFFF (positive signed max) for streaming."""
@@ -461,8 +576,11 @@ class AudioHub:
         log.info("AudioHub Lossless WAV pipeline starting (44.1kHz 16-bit stereo PCM, 50ms chunks)...")
 
         CHUNK_SIZE = 8820  # 50 ms of audio (2205 frames * 4 bytes)
+        last_error_log = 0.0
         while self.running:
             p_parec = None
+            stderr_task = None
+            stderr_chunks = []
             try:
                 env = get_pulse_server_env()
                 p_parec = await asyncio.create_subprocess_exec(
@@ -470,9 +588,18 @@ class AudioHub:
                     "--rate=44100", "--channels=2", "--format=s16le",
                     "--latency-msec=50", "--process-time-msec=20",
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
                     env=env
                 )
+
+                async def drain_stderr(proc):
+                    while True:
+                        chunk = await proc.stderr.read(4096)
+                        if not chunk:
+                            break
+                        stderr_chunks.append(chunk)
+
+                stderr_task = asyncio.create_task(drain_stderr(p_parec))
 
                 while self.running:
                     raw = await p_parec.stdout.readexactly(CHUNK_SIZE)
@@ -493,8 +620,22 @@ class AudioHub:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                log.warning(f"AudioHub parec error: {e}")
+                now = time.time()
+                if now - last_error_log >= 5.0:
+                    if stderr_task:
+                        try:
+                            await asyncio.wait_for(stderr_task, timeout=1.0)
+                        except Exception:
+                            pass
+                    detail = b"".join(stderr_chunks).decode("utf-8", "replace").strip()
+                    log.warning(
+                        f"AudioHub parec error: {e}"
+                        + (f" | {detail}" if detail else "")
+                    )
+                    last_error_log = now
             finally:
+                if stderr_task:
+                    stderr_task.cancel()
                 if p_parec:
                     try:
                         p_parec.kill()
@@ -931,17 +1072,13 @@ async def airplay_metadata_listener():
                     pass
 
 async def main():
-    # Calibrate PulseAudio null sink to 85% (-2.5 dB headroom) to prevent 0 dBFS clipping/wrapping
-    try:
-        env = get_pulse_server_env()
-        vol_proc = await asyncio.create_subprocess_exec(
-            "pactl", "set-sink-volume", "auto_null", "85%",
-            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-        )
-        await vol_proc.wait()
-        log.info("PulseAudio auto_null sink calibrated with -2.5 dB headroom (85%)")
-    except Exception as e:
-        log.warning(f"Could not calibrate auto_null headroom: {e}")
+    # Make sure PulseAudio is up and auto_null is the default sink for Soloist/AirPlay.
+    env, pulse_ok = ensure_pulse_audio()
+    if pulse_ok:
+        if not ensure_auto_null(env):
+            log.error("Audio capture may stay silent until auto_null is fixed.")
+    else:
+        log.error("Audio pipeline will not work until PulseAudio is running.")
 
     hub_task = asyncio.create_task(hub.run())
     server = await asyncio.start_server(client_handler, "0.0.0.0", HTTP_PORT)
