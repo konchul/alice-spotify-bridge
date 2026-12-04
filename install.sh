@@ -58,6 +58,10 @@ if [ "$OS_TYPE" = "debian" ]; then
         git clone https://github.com/konchul/alice-spotify-bridge.git "$INSTALL_DIR"
     fi
 
+    # Ensure scripts are executable even if the repo was cloned without the mode bit
+    chmod +x "$INSTALL_DIR/run_soloist.sh" 2>/dev/null || true
+    chmod +x "$INSTALL_DIR/setup.py" 2>/dev/null || true
+
     echo -e "\n🐍 3/5. Установка Python-зависимостей..."
     pip3 install --break-system-packages -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || \
     pip3 install -r "$INSTALL_DIR/requirements.txt"
