@@ -46,7 +46,7 @@ if [ "$OS_TYPE" = "debian" ]; then
 
     echo -e "\n📦 1/5. Установка системных пакетов (PulseAudio, Shairport-Sync, Python3)..."
     apt-get update -y
-    apt-get install -y git python3 python3-pip pulseaudio pulseaudio-utils shairport-sync curl wget
+    apt-get install -y git python3 python3-pip pulseaudio pulseaudio-utils libasound2-plugins alsa-utils shairport-sync curl wget
 
     INSTALL_DIR="/opt/alice-spotify-bridge"
     echo -e "\n📥 2/5. Загрузка репозитория в $INSTALL_DIR..."
@@ -57,6 +57,10 @@ if [ "$OS_TYPE" = "debian" ]; then
         rm -rf "$INSTALL_DIR"
         git clone https://github.com/konchul/alice-spotify-bridge.git "$INSTALL_DIR"
     fi
+
+    # Ensure scripts are executable even if the repo was cloned without the mode bit
+    chmod +x "$INSTALL_DIR/run_soloist.sh" 2>/dev/null || true
+    chmod +x "$INSTALL_DIR/setup.py" 2>/dev/null || true
 
     echo -e "\n🐍 3/5. Установка Python-зависимостей..."
     pip3 install --break-system-packages -r "$INSTALL_DIR/requirements.txt" 2>/dev/null || \
@@ -114,6 +118,7 @@ if [ "$OS_TYPE" = "openwrt" ]; then
 
     echo "Загрузка компонентов моста..."
     curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/bridge.py -o "$USB_DIR/bridge.py"
+    curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/yandex_auth.py -o "$USB_DIR/yandex_auth.py"
     curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/setup.py -o "$USB_DIR/setup.py"
     curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/run_soloist.sh -o "$USB_DIR/run_soloist.sh"
     curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/pulseaudio/default.pa -o "$USB_DIR/pulseaudio/default.pa"

@@ -6,7 +6,7 @@ After=network.target sound.target pulseaudio.service
 Type=simple
 User=root
 WorkingDirectory=/opt/alice-spotify-bridge
-ExecStart=/opt/alice-spotify-bridge/run_soloist.sh
+ExecStart=/bin/bash /opt/alice-spotify-bridge/run_soloist.sh
 Restart=always
 RestartSec=5
 

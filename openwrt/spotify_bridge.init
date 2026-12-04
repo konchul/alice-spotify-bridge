@@ -22,9 +22,13 @@ mount_chroot() {
     fi
 
     # 3. Always ensure latest bridge code and config are synced from USB
-    if [ -f "/mnt/usb/bridge.py" ]; then
-        cp "/mnt/usb/bridge.py" "$CHROOT_DIR/root/bridge.py"
-    fi
+    for f in bridge.py yandex_auth.py setup.py run_soloist.sh; do
+        if [ -f "/mnt/usb/$f" ]; then
+            cp "/mnt/usb/$f" "$CHROOT_DIR/root/$f"
+        fi
+    done
+    [ -f "$CHROOT_DIR/root/setup.py" ] && chmod +x "$CHROOT_DIR/root/setup.py"
+    [ -f "$CHROOT_DIR/root/run_soloist.sh" ] && chmod +x "$CHROOT_DIR/root/run_soloist.sh"
     if [ -f "/mnt/usb/config.json" ]; then
         cp "/mnt/usb/config.json" "$CHROOT_DIR/root/config.json"
     fi

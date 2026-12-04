@@ -11,10 +11,12 @@ import os
 import re
 import ssl
 import struct
+import subprocess
 import sys
 import time
-import urllib.request
 import websockets
+
+import yandex_auth
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,23 +48,36 @@ def get_default_local_ip(target_ip):
     except Exception:
         return "192.168.1.1"
 
-def list_yandex_devices(session_id):
-    if not session_id:
-        print("Error: session_id is empty! Please add session_id to config.json")
-        return
-    url = "https://quasar.yandex.ru/glagol/device_list"
-    req = urllib.request.Request(url, headers={"Cookie": f"Session_id={session_id}"})
+def list_yandex_devices(x_token="", session_id=""):
+    creds = yandex_auth.YandexCredentials(x_token, session_id)
+
+    local = yandex_auth.discover_local_speakers(timeout=4.0)
+    if local:
+        print("\n=== LOCAL ALICE DEVICES (mDNS) ===")
+        for d in local:
+            print(f"Name:     {d.get('name')}")
+            print(f"ID:       {d.get('id')}")
+            print(f"Platform: {d.get('platform')}")
+            print(f"Address:  {d.get('host')}:{d.get('port')}")
+            print("-" * 35)
+
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            print("\n=== YANDEX ALICE DEVICES FOUND ===")
-            for d in data.get("devices", []):
-                print(f"Name:     {d.get('name')}")
-                print(f"ID:       {d.get('id')}")
-                print(f"Platform: {d.get('platform')}")
-                print("-" * 35)
+        devices = [
+            d for d in creds.get_devices()
+            if yandex_auth.is_station_device(d)
+        ]
     except Exception as e:
-        print(f"Failed to fetch device list: {e}")
+        print(f"\nFailed to fetch device list from cloud: {e}")
+        if not local:
+            print("No config.json? Run setup.py to authorize via QR-code.")
+        return
+
+    print("\n=== YANDEX ALICE DEVICES FOUND ===")
+    for d in devices:
+        print(f"Name:     {d.get('name')}")
+        print(f"ID:       {d.get('id')}")
+        print(f"Platform: {d.get('platform')}")
+        print("-" * 35)
 
 _config_file = find_config_file()
 _config_data = {}
@@ -81,10 +96,20 @@ _server = _config_data.get("server", {})
 _airplay = _config_data.get("airplay", {})
 _audio = _config_data.get("audio", {})
 
+X_TOKEN = _yandex.get(
+    "x_token",
+    os.environ.get("YANDEX_TOKEN", os.environ.get("X_TOKEN", ""))
+)
 SESSION_ID = _yandex.get("session_id", os.environ.get("SESSION_ID", ""))
 DEVICE_ID = _yandex.get("device_id", os.environ.get("DEVICE_ID", ""))
 PLATFORM = _yandex.get("platform", os.environ.get("PLATFORM", "yandexmini_2"))
 STATION_IP = _yandex.get("station_ip", os.environ.get("STATION_IP", "192.168.1.102"))
+
+if not X_TOKEN and not SESSION_ID:
+    log.warning(
+        "Yandex OAuth token is not configured. "
+        "Run setup.py and log in via QR-code."
+    )
 
 _stream_host = _server.get("stream_host", os.environ.get("STREAM_HOST", "auto"))
 if not _stream_host or _stream_host == "auto":
@@ -102,25 +127,173 @@ AIRPLAY_AUDIO_FIFO = _airplay.get("audio_fifo", os.environ.get("AIRPLAY_AUDIO_FI
 AIRPLAY_META_FIFO = _airplay.get("meta_fifo", os.environ.get("AIRPLAY_META_FIFO", "/tmp/shairport-sync-metadata"))
 PAUSE_DEBOUNCE_SEC = float(_audio.get("pause_debounce_sec", 1.0))
 
+_credentials = None
+
+def get_credentials():
+    global _credentials
+    if _credentials is None:
+        _credentials = yandex_auth.YandexCredentials(X_TOKEN, SESSION_ID)
+    return _credentials
+
 def get_pulse_server_env():
     """Finds active PulseAudio / PipeWire socket to ensure reliable client connection."""
     env = dict(os.environ)
     if "HOME" not in env:
         env["HOME"] = "/root"
+    # Ignore a stale socket path inherited from systemd/SSH environment.
+    pulse_server = env.get("PULSE_SERVER", "")
+    if pulse_server.startswith("unix:"):
+        path = pulse_server[5:]
+        if path.startswith("path="):
+            path = path[5:]
+        if path and not os.path.exists(path):
+            log.warning(f"Ignoring stale PULSE_SERVER={pulse_server}")
+            env.pop("PULSE_SERVER", None)
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if "XDG_RUNTIME_DIR" not in env and uid is not None:
+        runtime_dir = f"/run/user/{uid}"
+        if os.path.isdir(runtime_dir):
+            env["XDG_RUNTIME_DIR"] = runtime_dir
     if "PULSE_SERVER" not in env:
-        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-        uid = os.getuid() if hasattr(os, "getuid") else None
+        xdg_runtime = env.get("XDG_RUNTIME_DIR", "")
         candidates = []
         if xdg_runtime:
             candidates.append(os.path.join(xdg_runtime, "pulse", "native"))
         if uid is not None:
             candidates.append(f"/run/user/{uid}/pulse/native")
+        candidates.extend(["/run/pulse/native", "/var/run/pulse/native"])
         candidates.extend(glob.glob("/tmp/pulse-*/native"))
         for sock in candidates:
             if os.path.exists(sock):
                 env["PULSE_SERVER"] = f"unix:{sock}"
                 break
     return env
+
+def _run_pactl(args, env, timeout=5):
+    try:
+        return subprocess.run(
+            ["pactl", *args], env=env, capture_output=True, text=True,
+            timeout=timeout
+        )
+    except Exception as e:
+        log.warning(f"pactl {' '.join(args)} failed: {e}")
+        return None
+
+def ensure_pulse_audio():
+    """Returns (env, ok, started). Tries to start headless PulseAudio if needed."""
+    env = get_pulse_server_env()
+    info = _run_pactl(["info"], env)
+    if info is not None and info.returncode == 0:
+        return env, True, False
+
+    reason = ""
+    if info is not None:
+        reason = (info.stderr or info.stdout or "").strip()
+    log.warning(f"PulseAudio is not available{': ' + reason if reason else ''}")
+
+    pulse_bin = shutil.which("pulseaudio")
+    if not pulse_bin:
+        log.error("pulseaudio binary not found. Install: apt-get install pulseaudio pulseaudio-utils")
+        return env, False, False
+
+    log.info("Trying to start headless PulseAudio...")
+    try:
+        subprocess.run(
+            [pulse_bin, "--start", "--exit-idle-time=-1", "--disallow-exit=1"],
+            env=env, capture_output=True, text=True, timeout=15
+        )
+    except Exception as e:
+        log.warning(f"Failed to start PulseAudio: {e}")
+    time.sleep(0.5)
+
+    env = get_pulse_server_env()
+    info = _run_pactl(["info"], env)
+    if info is not None and info.returncode == 0:
+        log.info("PulseAudio started.")
+        return env, True, True
+
+    log.error(
+        "PulseAudio is still unavailable. Start it manually: "
+        "pulseaudio --start --exit-idle-time=-1 --disallow-exit=1"
+    )
+    return env, False, False
+
+def restart_soloist_after_pulse():
+    """Restart Soloist if PulseAudio was started after it (avoids silent audio)."""
+    log.info("PulseAudio was started after Soloist; restarting Soloist to reconnect audio...")
+    try:
+        if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
+            result = subprocess.run(
+                ["systemctl", "restart", "soloist.service"],
+                capture_output=True, text=True, timeout=15
+            )
+            if result.returncode != 0:
+                log.warning(f"systemctl restart soloist failed: {(result.stderr or '').strip()}")
+        else:
+            # OpenWrt/procd will respawn the process automatically.
+            subprocess.run(
+                ["killall", "soloist"], capture_output=True, text=True, timeout=5
+            )
+    except Exception as e:
+        log.warning(f"Could not restart Soloist: {e}. Restart it manually if audio is silent.")
+
+def ensure_auto_null(env):
+    """Ensures the auto_null sink/monitor exists and is the default output."""
+    sinks = _run_pactl(["list", "short", "sinks"], env)
+    if sinks is None or sinks.returncode != 0:
+        log.error("Cannot query PulseAudio sinks; audio capture will not work.")
+        return False
+
+    if "auto_null" not in (sinks.stdout or ""):
+        log.warning("PulseAudio sink auto_null not found; loading module-null-sink...")
+        load = _run_pactl(
+            [
+                "load-module", "module-null-sink",
+                "sink_name=auto_null", "rate=44100", "channels=2",
+                "format=s16le",
+                "sink_properties=device.description=Spotify+AirPlay",
+            ],
+            env,
+        )
+        if load is not None and load.returncode != 0:
+            log.warning(f"module-null-sink load failed: {(load.stderr or '').strip()}")
+        sinks = _run_pactl(["list", "short", "sinks"], env)
+        if sinks is None or "auto_null" not in (sinks.stdout or ""):
+            log.error("Failed to create PulseAudio sink auto_null.")
+            return False
+
+    default = _run_pactl(["set-default-sink", "auto_null"], env)
+    if default is not None and default.returncode == 0:
+        log.info("PulseAudio default sink set to auto_null")
+    else:
+        log.warning("Could not set auto_null as the default PulseAudio sink")
+
+    vol = _run_pactl(["set-sink-volume", "auto_null", "85%"], env)
+    if vol is not None and vol.returncode == 0:
+        log.info("PulseAudio auto_null sink calibrated with -2.5 dB headroom (85%)")
+    else:
+        log.warning("Could not calibrate auto_null volume")
+
+    mute = _run_pactl(["set-sink-mute", "auto_null", "0"], env)
+    if mute is not None and mute.returncode == 0:
+        log.info("PulseAudio auto_null sink unmuted")
+    else:
+        log.warning("Could not unmute auto_null sink")
+
+    sources = _run_pactl(["list", "short", "sources"], env)
+    if sources is None or "auto_null.monitor" not in (sources.stdout or ""):
+        log.error("PulseAudio source auto_null.monitor not found; check PulseAudio config.")
+        return False
+
+    # Move already-playing streams (e.g. Soloist started before us) to auto_null.
+    inputs = _run_pactl(["list", "short", "sink-inputs"], env)
+    if inputs is not None and inputs.returncode == 0:
+        for line in (inputs.stdout or "").splitlines():
+            parts = line.split()
+            if parts:
+                _run_pactl(["move-sink-input", parts[0], "auto_null"], env)
+
+    return True
 
 def make_wav_header():
     """Generates standard 44-byte WAV header with 0x7FFFFFFF (positive signed max) for streaming."""
@@ -153,11 +326,7 @@ class GlagolClient:
         self.is_connected = False
 
     def _fetch_token_sync(self):
-        url = f"https://quasar.yandex.ru/glagol/token?device_id={DEVICE_ID}&platform={PLATFORM}"
-        req = urllib.request.Request(url, headers={"Cookie": f"Session_id={SESSION_ID}"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-            return data["token"]
+        return get_credentials().get_glagol_token(DEVICE_ID, PLATFORM)
 
     async def get_token(self):
         now = time.time()
@@ -382,6 +551,7 @@ class AudioHub:
         self.stream_token = 1
         # ~88 KB pre-buffer (~10 chunks * 8820 bytes = ~0.50s at 44.1kHz s16le stereo)
         self.recent_buffer = collections.deque(maxlen=10)
+        self._pulse_logged = False
 
     @property
     def active_clients(self):
@@ -405,6 +575,15 @@ class AudioHub:
                 pass
         self.subscribers[client_ip] = q
         log.info(f"AudioHub: client {client_ip} registered (active={self.active_clients})")
+
+        # One-time routing snapshot: shows where Soloist/AirPlay actually play.
+        if not self._pulse_logged:
+            self._pulse_logged = True
+            env = get_pulse_server_env()
+            for what in ("sinks", "sink-inputs"):
+                res = _run_pactl(["list", "short", what], env)
+                if res is not None and res.returncode == 0:
+                    log.info(f"PulseAudio {what}:\n{(res.stdout or '').strip()}")
 
     def unregister_client(self, client_ip, q):
         if self.subscribers.get(client_ip) == q:
@@ -433,8 +612,12 @@ class AudioHub:
         log.info("AudioHub Lossless WAV pipeline starting (44.1kHz 16-bit stereo PCM, 50ms chunks)...")
 
         CHUNK_SIZE = 8820  # 50 ms of audio (2205 frames * 4 bytes)
+        last_error_log = 0.0
+        last_level_log = 0.0
         while self.running:
             p_parec = None
+            stderr_task = None
+            stderr_chunks = []
             try:
                 env = get_pulse_server_env()
                 p_parec = await asyncio.create_subprocess_exec(
@@ -442,14 +625,36 @@ class AudioHub:
                     "--rate=44100", "--channels=2", "--format=s16le",
                     "--latency-msec=50", "--process-time-msec=20",
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
                     env=env
                 )
+
+                async def drain_stderr(proc):
+                    while True:
+                        chunk = await proc.stderr.read(4096)
+                        if not chunk:
+                            break
+                        stderr_chunks.append(chunk)
+
+                stderr_task = asyncio.create_task(drain_stderr(p_parec))
 
                 while self.running:
                     raw = await p_parec.stdout.readexactly(CHUNK_SIZE)
                     if not raw:
                         break
+
+                    now = time.time()
+                    if now - last_level_log >= 10.0:
+                        try:
+                            samples = memoryview(raw).cast("h")
+                            peak = max((abs(s) for s in samples), default=0)
+                        except Exception:
+                            peak = -1
+                        log.info(
+                            f"AudioHub: captured peak={peak}/32767"
+                            + (" (silence)" if peak == 0 else "")
+                        )
+                        last_level_log = now
 
                     self.recent_buffer.append(raw)
                     for ip, q in list(self.subscribers.items()):
@@ -465,8 +670,22 @@ class AudioHub:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                log.warning(f"AudioHub parec error: {e}")
+                now = time.time()
+                if now - last_error_log >= 5.0:
+                    if stderr_task:
+                        try:
+                            await asyncio.wait_for(stderr_task, timeout=1.0)
+                        except Exception:
+                            pass
+                    detail = b"".join(stderr_chunks).decode("utf-8", "replace").strip()
+                    log.warning(
+                        f"AudioHub parec error: {e}"
+                        + (f" | {detail}" if detail else "")
+                    )
+                    last_error_log = now
             finally:
+                if stderr_task:
+                    stderr_task.cancel()
                 if p_parec:
                     try:
                         p_parec.kill()
@@ -588,6 +807,7 @@ state = State()
 async def client_handler(reader, writer):
     q = None
     total = 0
+    client_ip = "unknown"
     try:
         req_line = await reader.readline()
         if not req_line:
@@ -808,6 +1028,8 @@ async def soloist_monitor():
 
                     elif msg_type in ("playback_changed", "playback_state"):
                         status = data.get("status", "")
+                        if status:
+                            log.info(f"Soloist playback status: {status}")
                         item = data.get("item")
                         if item:
                             state.last_title, state.last_artist, state.last_img = extract_track_info(item)
@@ -903,17 +1125,15 @@ async def airplay_metadata_listener():
                     pass
 
 async def main():
-    # Calibrate PulseAudio null sink to 85% (-2.5 dB headroom) to prevent 0 dBFS clipping/wrapping
-    try:
-        env = get_pulse_server_env()
-        vol_proc = await asyncio.create_subprocess_exec(
-            "pactl", "set-sink-volume", "auto_null", "85%",
-            env=env, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-        )
-        await vol_proc.wait()
-        log.info("PulseAudio auto_null sink calibrated with -2.5 dB headroom (85%)")
-    except Exception as e:
-        log.warning(f"Could not calibrate auto_null headroom: {e}")
+    # Make sure PulseAudio is up and auto_null is the default sink for Soloist/AirPlay.
+    env, pulse_ok, pulse_started = ensure_pulse_audio()
+    if pulse_ok:
+        if not ensure_auto_null(env):
+            log.error("Audio capture may stay silent until auto_null is fixed.")
+        if pulse_started:
+            restart_soloist_after_pulse()
+    else:
+        log.error("Audio pipeline will not work until PulseAudio is running.")
 
     hub_task = asyncio.create_task(hub.run())
     server = await asyncio.start_server(client_handler, "0.0.0.0", HTTP_PORT)
@@ -938,7 +1158,7 @@ async def main():
 
 if __name__ == "__main__":
     if "--list-devices" in sys.argv or "--discover" in sys.argv:
-        list_yandex_devices(SESSION_ID)
+        list_yandex_devices(X_TOKEN, SESSION_ID)
         sys.exit(0)
     try:
         asyncio.run(main())
