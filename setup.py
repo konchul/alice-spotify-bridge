@@ -385,22 +385,7 @@ def main():
             json.dump(new_config, f, indent=2, ensure_ascii=False)
         print("✅ Конфигурация сохранена в текущую папку: config.json")
 
-    # 6. Обновление run_soloist.sh
-    soloist_script = "/root/run_soloist.sh"
-    if os.path.isfile(soloist_script):
-        try:
-            content = f'''#!/bin/bash
-export HOME=/root
-exec /usr/local/bin/soloist -n "{spotify_name}" -k "{spotify_key}" -D /root/soloist_data -C /root/soloist_cache -w 127.0.0.1:9090 -v
-'''
-            with open(soloist_script, "w", encoding="utf-8") as f:
-                f.write(content)
-            os.chmod(soloist_script, 0o755)
-            print(f"✅ Обновлен скрипт запуска Spotify Connect: {soloist_script}")
-        except Exception as e:
-            print(f"⚠️  Не удалось обновить {soloist_script}: {e}")
-
-    # 7. Предложение перезапуска
+    # 6. Предложение перезапуска
     print("\n" + "=" * 65)
     print("🎉 Настройка успешно завершена!")
     print("=" * 65)

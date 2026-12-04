@@ -161,6 +161,7 @@ def get_pulse_server_env():
             candidates.append(os.path.join(xdg_runtime, "pulse", "native"))
         if uid is not None:
             candidates.append(f"/run/user/{uid}/pulse/native")
+        candidates.extend(["/run/pulse/native", "/var/run/pulse/native"])
         candidates.extend(glob.glob("/tmp/pulse-*/native"))
         for sock in candidates:
             if os.path.exists(sock):

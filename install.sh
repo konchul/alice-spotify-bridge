@@ -46,7 +46,7 @@ if [ "$OS_TYPE" = "debian" ]; then
 
     echo -e "\n📦 1/5. Установка системных пакетов (PulseAudio, Shairport-Sync, Python3)..."
     apt-get update -y
-    apt-get install -y git python3 python3-pip pulseaudio pulseaudio-utils shairport-sync curl wget
+    apt-get install -y git python3 python3-pip pulseaudio pulseaudio-utils libasound2-plugins alsa-utils shairport-sync curl wget
 
     INSTALL_DIR="/opt/alice-spotify-bridge"
     echo -e "\n📥 2/5. Загрузка репозитория в $INSTALL_DIR..."
