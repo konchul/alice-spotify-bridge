@@ -8,8 +8,11 @@ import os
 import sys
 import json
 import socket
-import urllib.request
+import shutil
 import subprocess
+import time
+
+import yandex_auth
 
 CONFIG_PATHS = [
     "/root/config.json",
@@ -45,20 +48,132 @@ def check_ip_port(ip, port, timeout=3):
     except Exception:
         return False
 
-def get_yandex_devices(session_id):
-    url = "https://quasar.yandex.ru/glagol/device_list"
-    req = urllib.request.Request(url, headers={"Cookie": f"Session_id={session_id}"})
+def print_qr(link):
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if data.get("status") == "ok":
-                # Filter devices that look like speakers or glagol endpoints
-                devices = data.get("devices", [])
-                valid = [d for d in devices if d.get("platform") and not d.get("platform").startswith("alice_app")]
-                return valid if valid else devices
+        import qrcode
+    except ImportError:
+        return False
+    try:
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(link)
+        qr.make(fit=True)
+        qr.print_ascii(invert=True)
+        return True
+    except Exception:
+        return False
+
+
+def qr_login():
+    print("Откройте приложение «Яндекс» на телефоне и отсканируйте QR-код.")
+    print("Пароль и cookie вводить не нужно.\n")
+    try:
+        session = yandex_auth.start_qr_login()
     except Exception as e:
-        print(f"\n❌ Ошибка обращения к API Яндекса: {e}")
-    return None
+        print(f"❌ Не удалось начать QR-вход: {e}")
+        return None, None
+
+    if not print_qr(session.link):
+        print("(Для QR в терминале установите пакет qrcode: pip3 install qrcode)")
+    print(f"\nСсылка для входа: {session.link}")
+    print("\n⏳ Ожидание подтверждения... (Ctrl+C — отмена)")
+
+    deadline = time.time() + 180
+    failures = 0
+    while time.time() < deadline:
+        try:
+            token = session.poll()
+            failures = 0
+        except Exception as e:
+            failures += 1
+            print(f"\n⚠️  Ошибка проверки QR-входа ({failures}/3): {e}")
+            if failures >= 3:
+                return None, None
+            time.sleep(2)
+            continue
+        if token:
+            print("\n✅ QR-вход подтверждён.")
+            try:
+                return token, yandex_auth.get_music_token(token)
+            except Exception as e:
+                print(f"❌ Не удалось получить music_token: {e}")
+                return None, None
+        print(".", end="", flush=True)
+        time.sleep(2)
+
+    print("\n❌ Время ожидания QR-входа истекло.")
+    return None, None
+
+
+def manual_token_login():
+    print("\nМожно вставить OAuth-токен (x_token) вручную.")
+    while True:
+        token = input("OAuth x_token (Enter — пропустить): ").strip()
+        if not token:
+            return None, None
+        try:
+            return token, yandex_auth.get_music_token(token)
+        except Exception as e:
+            print(f"❌ Токен не подошёл: {e}")
+
+
+def merge_devices(cloud_devices, local_devices):
+    merged = {}
+    for d in cloud_devices:
+        dev_id = d.get("id")
+        if not dev_id:
+            continue
+        merged[dev_id] = {
+            "id": dev_id,
+            "name": d.get("name") or dev_id,
+            "platform": d.get("platform", ""),
+            "host": None,
+        }
+    for d in local_devices:
+        dev_id = d.get("id") or d.get("device_id")
+        if not dev_id:
+            continue
+        item = merged.setdefault(dev_id, {
+            "id": dev_id,
+            "name": dev_id,
+            "platform": "",
+            "host": None,
+        })
+        item["platform"] = item.get("platform") or d.get("platform", "")
+        item["host"] = d.get("host") or item.get("host")
+        if item.get("name") in (None, "", dev_id):
+            item["name"] = d.get("name") or item["name"]
+
+    devices = list(merged.values())
+    # Отсекаем мобильные приложения и не-аудио устройства, если есть колонки
+    stations = [d for d in devices if yandex_auth.is_station_device(d)]
+    return stations or devices
+
+def get_restart_command():
+    """Возвращает (argv, подсказка) для перезапуска службы на текущей системе."""
+    # OpenWrt / procd
+    if os.path.isfile("/etc/init.d/spotify_bridge"):
+        return (
+            ["/etc/init.d/spotify_bridge", "restart"],
+            "/etc/init.d/spotify_bridge restart",
+        )
+
+    # Debian / Ubuntu / Raspberry Pi OS (systemd)
+    systemd_unit = any(
+        os.path.isfile(path)
+        for path in (
+            "/etc/systemd/system/alice-spotify-bridge.service",
+            "/lib/systemd/system/alice-spotify-bridge.service",
+            "/usr/lib/systemd/system/alice-spotify-bridge.service",
+        )
+    )
+    if os.path.isdir("/run/systemd/system") and shutil.which("systemctl") and systemd_unit:
+        return (
+            ["systemctl", "restart", "soloist.service", "alice-spotify-bridge.service"],
+            "sudo systemctl restart soloist.service alice-spotify-bridge.service",
+        )
+
+    return None, None
+
 
 def main():
     print("=" * 65)
@@ -91,27 +206,64 @@ def main():
         spotify_cfg.get("device_name", "Alice 27")
     )
 
-    # 2. Yandex Session_id
+    # 2. Яндекс Авторизация (OAuth)
     print("\n" + "-" * 65)
-    print("▶️  ШАГ 2: Яндекс Авторизация (Session_id)")
+    print("▶️  ШАГ 2: Яндекс Авторизация (QR-код, без cookie)")
     print("-" * 65)
-    print("Инструкция: войдите в yandex.ru в браузере -> F12 -> Application ->")
-    print("Cookies -> yandex.ru -> скопируйте значение 'Session_id'.\n")
+    print("Вход выполняется через приложение «Яндекс»: пароль и cookie не нужны.")
+    print("Токен сохраняется в config.json и действует долго.\n")
 
-    session_id = prompt(
-        "Yandex Session_id Cookie",
-        yandex_cfg.get("session_id", "")
-    )
+    x_token = yandex_cfg.get("x_token", "")
+    music_token = None
 
-    if not session_id:
-        print("❌ Ошибка: Session_id обязателен для авторизации в Glagol API!")
+    if x_token:
+        print("ℹ️  Найден сохранённый OAuth-токен.")
+        reuse = input("Использовать его? [Y/n]: ").strip().lower()
+        if reuse in ("", "y", "yes", "д", "да"):
+            try:
+                music_token = yandex_auth.get_music_token(x_token)
+                print("✅ Токен действителен.")
+            except Exception as e:
+                print(f"⚠️  Сохранённый токен не работает: {e}")
+                x_token = ""
+        else:
+            x_token = ""
+
+    # Однократная миграция старого Session_id (если он был в конфиге)
+    if not x_token and yandex_cfg.get("session_id"):
+        try:
+            print("\n🔄 Найден старый Session_id — обмениваю на OAuth-токен...")
+            x_token = yandex_auth.exchange_session_id(yandex_cfg["session_id"])
+            music_token = yandex_auth.get_music_token(x_token)
+            print("✅ Session_id успешно заменён на OAuth-токен.")
+        except Exception as e:
+            print(f"⚠️  Не удалось мигрировать Session_id: {e}")
+            x_token = ""
+
+    if not x_token:
+        x_token, music_token = qr_login()
+
+    if not x_token:
+        print("\nQR-вход не удался. Можно ввести OAuth x_token вручную.")
+        x_token, music_token = manual_token_login()
+
+    if not x_token or not music_token:
+        print("❌ Ошибка: без авторизации Яндекс настройка невозможна.")
         sys.exit(1)
 
-    print("\n🔄 Подключение к Яндекс Quasar API и поиск колонок...")
-    devices = get_yandex_devices(session_id)
+    print("\n🔄 Поиск колонок в локальной сети и облаке...")
+    local_devices = yandex_auth.discover_local_speakers(timeout=4.0)
+    try:
+        cloud_devices = yandex_auth.list_devices(music_token)
+    except Exception as e:
+        print(f"⚠️  Облачный список устройств недоступен: {e}")
+        cloud_devices = []
+
+    devices = merge_devices(cloud_devices, local_devices)
 
     selected_id = yandex_cfg.get("device_id", "")
     selected_platform = yandex_cfg.get("platform", "yandexmini_2")
+    selected_host = None
 
     if devices:
         print(f"✅ Найдено устройств с Алисой: {len(devices)}")
@@ -120,20 +272,28 @@ def main():
             name = d.get("name", "Колонка")
             dev_id = d.get("id", "")
             platform = d.get("platform", "")
+            host = d.get("host") or ""
             is_current = " (текущая)" if dev_id == selected_id else ""
-            print(f"  [{idx}] {name}  |  Модель: {platform}  |  ID: {dev_id}{is_current}")
+            extra = f"  |  IP: {host}" if host else ""
+            print(f"  [{idx}] {name}  |  Модель: {platform}  |  ID: {dev_id}{extra}{is_current}")
 
         while True:
             choice = input(f"\nВведите номер устройства [1-{len(devices)}] или нажмите Enter: ").strip()
             if not choice and selected_id:
                 print(f"-> Оставлено текущее: ID {selected_id}")
+                for d in devices:
+                    if d.get("id") == selected_id:
+                        selected_host = d.get("host")
+                        selected_platform = d.get("platform") or selected_platform
+                        break
                 break
             try:
                 n = int(choice)
                 if 1 <= n <= len(devices):
                     chosen = devices[n - 1]
                     selected_id = chosen.get("id")
-                    selected_platform = chosen.get("platform")
+                    selected_platform = chosen.get("platform") or selected_platform
+                    selected_host = chosen.get("host")
                     print(f"-> Выбрано: {chosen.get('name')} (ID: {selected_id}, Модель: {selected_platform})")
                     break
                 else:
@@ -149,7 +309,10 @@ def main():
     print("\n" + "-" * 65)
     print("▶️  ШАГ 3: Локальный IP-адрес Яндекс Станции")
     print("-" * 65)
-    station_ip = prompt("Локальный IP-адрес Станции в вашей Wi-Fi сети", yandex_cfg.get("station_ip", "192.168.1.102"))
+    station_ip = prompt(
+        "Локальный IP-адрес Станции в вашей Wi-Fi сети",
+        selected_host or yandex_cfg.get("station_ip", "192.168.1.102")
+    )
 
     # ПРЕДУПРЕЖДЕНИЕ О СТАТИЧЕСКОМ IP
     print("\n" + "!" * 65)
@@ -175,7 +338,7 @@ def main():
             "api_key": spotify_key
         },
         "yandex": {
-            "session_id": session_id,
+            "x_token": x_token,
             "station_ip": station_ip,
             "device_id": selected_id,
             "platform": selected_platform
@@ -207,7 +370,10 @@ def main():
             try:
                 with open(target, "w", encoding="utf-8") as f:
                     json.dump(new_config, f, indent=2, ensure_ascii=False)
-                os.chmod(target, 0o600)
+                try:
+                    os.chmod(target, 0o600)
+                except OSError:
+                    pass
                 print(f"✅ Конфигурация сохранена в: {target}")
                 saved_any = True
             except Exception as e:
@@ -241,16 +407,29 @@ exec /usr/local/bin/soloist -n "{spotify_name}" -k "{spotify_key}" -D /root/solo
 
     ans = input("\nПерезапустить сервис прямо сейчас для применения? [Y/n]: ").strip().lower()
     if ans in ("", "y", "yes", "д", "да"):
-        print("\n🔄 Перезапуск службы spotify_bridge...")
-        if os.path.isfile("/etc/init.d/spotify_bridge"):
-            subprocess.run(["/etc/init.d/spotify_bridge", "restart"])
-            print("✅ Служба перезапущена! Проверьте звук.")
+        print("\n🔄 Перезапуск службы...")
+        cmd, hint = get_restart_command()
+        if not cmd:
+            print("ℹ️  Не удалось определить способ перезапуска (chroot/нестандартная система).")
+            print("   Выполните вручную на хосте:")
+            print("     OpenWrt: /etc/init.d/spotify_bridge restart")
+            print("     Debian:  sudo systemctl restart soloist.service alice-spotify-bridge.service")
         else:
-            # Maybe inside chroot or other system
-            print("ℹ️  Служба перезапущена через команду: /etc/init.d/spotify_bridge restart")
+            try:
+                result = subprocess.run(cmd, check=False)
+            except Exception as e:
+                print(f"⚠️  Не удалось перезапустить автоматически: {e}")
+                print(f"   Выполните вручную: {hint}")
+            else:
+                if result.returncode == 0:
+                    print("✅ Служба перезапущена! Проверьте звук.")
+                else:
+                    print(f"⚠️  Команда завершилась с кодом {result.returncode}.")
+                    print(f"   Выполните вручную: {hint}")
     else:
         print("\nДля применения настроек выполните вручную:")
-        print("  /etc/init.d/spotify_bridge restart")
+        print("  OpenWrt: /etc/init.d/spotify_bridge restart")
+        print("  Debian:  sudo systemctl restart soloist.service alice-spotify-bridge.service")
 
 if __name__ == "__main__":
     try:

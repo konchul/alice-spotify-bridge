@@ -13,8 +13,9 @@ import ssl
 import struct
 import sys
 import time
-import urllib.request
 import websockets
+
+import yandex_auth
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,23 +47,36 @@ def get_default_local_ip(target_ip):
     except Exception:
         return "192.168.1.1"
 
-def list_yandex_devices(session_id):
-    if not session_id:
-        print("Error: session_id is empty! Please add session_id to config.json")
-        return
-    url = "https://quasar.yandex.ru/glagol/device_list"
-    req = urllib.request.Request(url, headers={"Cookie": f"Session_id={session_id}"})
+def list_yandex_devices(x_token="", session_id=""):
+    creds = yandex_auth.YandexCredentials(x_token, session_id)
+
+    local = yandex_auth.discover_local_speakers(timeout=4.0)
+    if local:
+        print("\n=== LOCAL ALICE DEVICES (mDNS) ===")
+        for d in local:
+            print(f"Name:     {d.get('name')}")
+            print(f"ID:       {d.get('id')}")
+            print(f"Platform: {d.get('platform')}")
+            print(f"Address:  {d.get('host')}:{d.get('port')}")
+            print("-" * 35)
+
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            print("\n=== YANDEX ALICE DEVICES FOUND ===")
-            for d in data.get("devices", []):
-                print(f"Name:     {d.get('name')}")
-                print(f"ID:       {d.get('id')}")
-                print(f"Platform: {d.get('platform')}")
-                print("-" * 35)
+        devices = [
+            d for d in creds.get_devices()
+            if yandex_auth.is_station_device(d)
+        ]
     except Exception as e:
-        print(f"Failed to fetch device list: {e}")
+        print(f"\nFailed to fetch device list from cloud: {e}")
+        if not local:
+            print("No config.json? Run setup.py to authorize via QR-code.")
+        return
+
+    print("\n=== YANDEX ALICE DEVICES FOUND ===")
+    for d in devices:
+        print(f"Name:     {d.get('name')}")
+        print(f"ID:       {d.get('id')}")
+        print(f"Platform: {d.get('platform')}")
+        print("-" * 35)
 
 _config_file = find_config_file()
 _config_data = {}
@@ -81,10 +95,20 @@ _server = _config_data.get("server", {})
 _airplay = _config_data.get("airplay", {})
 _audio = _config_data.get("audio", {})
 
+X_TOKEN = _yandex.get(
+    "x_token",
+    os.environ.get("YANDEX_TOKEN", os.environ.get("X_TOKEN", ""))
+)
 SESSION_ID = _yandex.get("session_id", os.environ.get("SESSION_ID", ""))
 DEVICE_ID = _yandex.get("device_id", os.environ.get("DEVICE_ID", ""))
 PLATFORM = _yandex.get("platform", os.environ.get("PLATFORM", "yandexmini_2"))
 STATION_IP = _yandex.get("station_ip", os.environ.get("STATION_IP", "192.168.1.102"))
+
+if not X_TOKEN and not SESSION_ID:
+    log.warning(
+        "Yandex OAuth token is not configured. "
+        "Run setup.py and log in via QR-code."
+    )
 
 _stream_host = _server.get("stream_host", os.environ.get("STREAM_HOST", "auto"))
 if not _stream_host or _stream_host == "auto":
@@ -101,6 +125,14 @@ if not os.path.exists(SOLOIST_DATA) and os.path.exists("./soloist_data"):
 AIRPLAY_AUDIO_FIFO = _airplay.get("audio_fifo", os.environ.get("AIRPLAY_AUDIO_FIFO", "/tmp/shairport-sync-audio"))
 AIRPLAY_META_FIFO = _airplay.get("meta_fifo", os.environ.get("AIRPLAY_META_FIFO", "/tmp/shairport-sync-metadata"))
 PAUSE_DEBOUNCE_SEC = float(_audio.get("pause_debounce_sec", 1.0))
+
+_credentials = None
+
+def get_credentials():
+    global _credentials
+    if _credentials is None:
+        _credentials = yandex_auth.YandexCredentials(X_TOKEN, SESSION_ID)
+    return _credentials
 
 def get_pulse_server_env():
     """Finds active PulseAudio / PipeWire socket to ensure reliable client connection."""
@@ -153,11 +185,7 @@ class GlagolClient:
         self.is_connected = False
 
     def _fetch_token_sync(self):
-        url = f"https://quasar.yandex.ru/glagol/token?device_id={DEVICE_ID}&platform={PLATFORM}"
-        req = urllib.request.Request(url, headers={"Cookie": f"Session_id={SESSION_ID}"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-            return data["token"]
+        return get_credentials().get_glagol_token(DEVICE_ID, PLATFORM)
 
     async def get_token(self):
         now = time.time()
@@ -938,7 +966,7 @@ async def main():
 
 if __name__ == "__main__":
     if "--list-devices" in sys.argv or "--discover" in sys.argv:
-        list_yandex_devices(SESSION_ID)
+        list_yandex_devices(X_TOKEN, SESSION_ID)
         sys.exit(0)
     try:
         asyncio.run(main())

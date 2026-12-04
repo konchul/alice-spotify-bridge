@@ -4,7 +4,7 @@
     "api_key": "YOUR_SPOTIFY_DEVELOPER_KEY_SPAK_HERE"
   },
   "yandex": {
-    "session_id": "YOUR_YANDEX_SESSION_ID_COOKIE_HERE",
+    "x_token": "YOUR_YANDEX_OAUTH_TOKEN_HERE",
     "station_ip": "192.168.1.100",
     "device_id": "YOUR_DEVICE_ID_HERE",
     "platform": "yandexmini_2"

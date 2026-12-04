@@ -114,6 +114,7 @@ if [ "$OS_TYPE" = "openwrt" ]; then
 
     echo "Загрузка компонентов моста..."
     curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/bridge.py -o "$USB_DIR/bridge.py"
+    curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/yandex_auth.py -o "$USB_DIR/yandex_auth.py"
     curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/setup.py -o "$USB_DIR/setup.py"
     curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/run_soloist.sh -o "$USB_DIR/run_soloist.sh"
     curl -sSL https://raw.githubusercontent.com/konchul/alice-spotify-bridge/main/pulseaudio/default.pa -o "$USB_DIR/pulseaudio/default.pa"
