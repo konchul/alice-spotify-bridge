@@ -179,11 +179,11 @@ def _run_pactl(args, env, timeout=5):
         return None
 
 def ensure_pulse_audio():
-    """Returns (env, ok). Tries to start headless PulseAudio if it is not running."""
+    """Returns (env, ok, started). Tries to start headless PulseAudio if needed."""
     env = get_pulse_server_env()
     info = _run_pactl(["info"], env)
     if info is not None and info.returncode == 0:
-        return env, True
+        return env, True, False
 
     reason = ""
     if info is not None:
@@ -193,7 +193,7 @@ def ensure_pulse_audio():
     pulse_bin = shutil.which("pulseaudio")
     if not pulse_bin:
         log.error("pulseaudio binary not found. Install: apt-get install pulseaudio pulseaudio-utils")
-        return env, False
+        return env, False, False
 
     log.info("Trying to start headless PulseAudio...")
     try:
@@ -209,13 +209,32 @@ def ensure_pulse_audio():
     info = _run_pactl(["info"], env)
     if info is not None and info.returncode == 0:
         log.info("PulseAudio started.")
-        return env, True
+        return env, True, True
 
     log.error(
         "PulseAudio is still unavailable. Start it manually: "
         "pulseaudio --start --exit-idle-time=-1 --disallow-exit=1"
     )
-    return env, False
+    return env, False, False
+
+def restart_soloist_after_pulse():
+    """Restart Soloist if PulseAudio was started after it (avoids silent audio)."""
+    log.info("PulseAudio was started after Soloist; restarting Soloist to reconnect audio...")
+    try:
+        if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
+            result = subprocess.run(
+                ["systemctl", "restart", "soloist.service"],
+                capture_output=True, text=True, timeout=15
+            )
+            if result.returncode != 0:
+                log.warning(f"systemctl restart soloist failed: {(result.stderr or '').strip()}")
+        else:
+            # OpenWrt/procd will respawn the process automatically.
+            subprocess.run(
+                ["killall", "soloist"], capture_output=True, text=True, timeout=5
+            )
+    except Exception as e:
+        log.warning(f"Could not restart Soloist: {e}. Restart it manually if audio is silent.")
 
 def ensure_auto_null(env):
     """Ensures the auto_null sink/monitor exists and is the default output."""
@@ -253,6 +272,12 @@ def ensure_auto_null(env):
         log.info("PulseAudio auto_null sink calibrated with -2.5 dB headroom (85%)")
     else:
         log.warning("Could not calibrate auto_null volume")
+
+    mute = _run_pactl(["set-sink-mute", "auto_null", "0"], env)
+    if mute is not None and mute.returncode == 0:
+        log.info("PulseAudio auto_null sink unmuted")
+    else:
+        log.warning("Could not unmute auto_null sink")
 
     sources = _run_pactl(["list", "short", "sources"], env)
     if sources is None or "auto_null.monitor" not in (sources.stdout or ""):
@@ -525,6 +550,7 @@ class AudioHub:
         self.stream_token = 1
         # ~88 KB pre-buffer (~10 chunks * 8820 bytes = ~0.50s at 44.1kHz s16le stereo)
         self.recent_buffer = collections.deque(maxlen=10)
+        self._pulse_logged = False
 
     @property
     def active_clients(self):
@@ -548,6 +574,15 @@ class AudioHub:
                 pass
         self.subscribers[client_ip] = q
         log.info(f"AudioHub: client {client_ip} registered (active={self.active_clients})")
+
+        # One-time routing snapshot: shows where Soloist/AirPlay actually play.
+        if not self._pulse_logged:
+            self._pulse_logged = True
+            env = get_pulse_server_env()
+            for what in ("sinks", "sink-inputs"):
+                res = _run_pactl(["list", "short", what], env)
+                if res is not None and res.returncode == 0:
+                    log.info(f"PulseAudio {what}:\n{(res.stdout or '').strip()}")
 
     def unregister_client(self, client_ip, q):
         if self.subscribers.get(client_ip) == q:
@@ -577,6 +612,7 @@ class AudioHub:
 
         CHUNK_SIZE = 8820  # 50 ms of audio (2205 frames * 4 bytes)
         last_error_log = 0.0
+        last_level_log = 0.0
         while self.running:
             p_parec = None
             stderr_task = None
@@ -605,6 +641,19 @@ class AudioHub:
                     raw = await p_parec.stdout.readexactly(CHUNK_SIZE)
                     if not raw:
                         break
+
+                    now = time.time()
+                    if now - last_level_log >= 10.0:
+                        try:
+                            samples = memoryview(raw).cast("h")
+                            peak = max((abs(s) for s in samples), default=0)
+                        except Exception:
+                            peak = -1
+                        log.info(
+                            f"AudioHub: captured peak={peak}/32767"
+                            + (" (silence)" if peak == 0 else "")
+                        )
+                        last_level_log = now
 
                     self.recent_buffer.append(raw)
                     for ip, q in list(self.subscribers.items()):
@@ -757,6 +806,7 @@ state = State()
 async def client_handler(reader, writer):
     q = None
     total = 0
+    client_ip = "unknown"
     try:
         req_line = await reader.readline()
         if not req_line:
@@ -977,6 +1027,8 @@ async def soloist_monitor():
 
                     elif msg_type in ("playback_changed", "playback_state"):
                         status = data.get("status", "")
+                        if status:
+                            log.info(f"Soloist playback status: {status}")
                         item = data.get("item")
                         if item:
                             state.last_title, state.last_artist, state.last_img = extract_track_info(item)
@@ -1073,10 +1125,12 @@ async def airplay_metadata_listener():
 
 async def main():
     # Make sure PulseAudio is up and auto_null is the default sink for Soloist/AirPlay.
-    env, pulse_ok = ensure_pulse_audio()
+    env, pulse_ok, pulse_started = ensure_pulse_audio()
     if pulse_ok:
         if not ensure_auto_null(env):
             log.error("Audio capture may stay silent until auto_null is fixed.")
+        if pulse_started:
+            restart_soloist_after_pulse()
     else:
         log.error("Audio pipeline will not work until PulseAudio is running.")
 
